@@ -34,7 +34,10 @@ class FakeTradehull:
         self.instrument_df = pd.DataFrame([{
             "SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "FUTIDX",
             "SEM_CUSTOM_SYMBOL": "NIFTY XYZ FUT", "SEM_TRADING_SYMBOL": "NIFTY-X-FUT",
-            "SEM_EXPIRY_DATE": str(TODAY + datetime.timedelta(days=20))}])
+            "SEM_EXPIRY_DATE": str(TODAY + datetime.timedelta(days=20)), "SEM_LOT_UNITS": 65}, {
+            "SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "FUTIDX",
+            "SEM_CUSTOM_SYMBOL": "BANKNIFTY XYZ FUT", "SEM_TRADING_SYMBOL": "BANKNIFTY-X-FUT",
+            "SEM_EXPIRY_DATE": str(TODAY + datetime.timedelta(days=26)), "SEM_LOT_UNITS": 30}])
         self.requested = []
         self.ltp_times = []
         # Option legs: a 25650 ATM pair and the 2-strike OTM pair, with fixed LTPs. Instrument rows
@@ -66,7 +69,7 @@ class FakeTradehull:
     def get_ltp_data(self, names, debug="NO"):
         names = names if isinstance(names, list) else [names]
         self.ltp_times.append(self.clock.now)
-        return {n: (self.spot_ltp() if n == "NIFTY" else self.option_prices[n]) for n in names}
+        return {n: (self.spot_ltp() if n in ("NIFTY", "BANKNIFTY") else self.option_prices[n]) for n in names}
 
     def get_lot_size(self, tradingsymbol):
         return 65
@@ -90,7 +93,7 @@ class FakeTradehull:
 
 
 def _run(monkeypatch, tmp_path, start, data, last_published=None, paper=False, publish_delay=PUBLISH_DELAY,
-         poll_seconds=10, spot_path=None, exit_mode="tick"):
+         poll_seconds=10, spot_path=None, exit_mode="tick", **extra):
     spot, fut = data
     FakeTradehull.spot_path = spot_path
     FakeTradehull.publish_delay = publish_delay
@@ -104,15 +107,18 @@ def _run(monkeypatch, tmp_path, start, data, last_published=None, paper=False, p
     monkeypatch.setattr(vm.time, "sleep", FakeTradehull.clock.sleep)
     cfg = dict(vh.DEFAULT_CONFIG, output_dir=str(tmp_path), levels_mode="auto", poll_seconds=poll_seconds,
                exit_mode=exit_mode, dashboard=False,          # no HTTP server in tests; see the dashboard test below
-               exit_strategy="fixed")                         # these tests assert target exits
+               exit_strategy="fixed", **extra)                 # these tests assert target exits
     printed = []
     monkeypatch.setattr("builtins.print", lambda *a, **k: printed.append(" ".join(str(x) for x in a)))
     engine_holder = {}
     orig_init = vh.VwapEngine.__init__
 
+    _run.engines = []
+
     def capture_init(self, *a, **k):
         orig_init(self, *a, **k)
         engine_holder["engine"] = self
+        _run.engines.append(self)
     monkeypatch.setattr(vh.VwapEngine, "__init__", capture_init)
     vm.run_live(cfg, paper=paper, dashboard=_run.dashboard, keep_alive=False)
     return engine_holder["engine"], printed, FakeTradehull.instances[0]
@@ -432,7 +438,9 @@ def test_dashboard_refreshes_between_candle_closes_while_flat(monkeypatch, tmp_p
     orig = state.publish
 
     def spy(*a, **k):
-        updates.append((FakeTradehull.clock.now, k.get("live_candle")))
+        lc = k.get("live_candle")
+        lc = lc.get("NIFTY") if isinstance(lc, dict) else lc          # keyed by instrument
+        updates.append((FakeTradehull.clock.now, lc))
         return orig(*a, **k)
     state.publish = spy
     _run.dashboard = state
@@ -462,3 +470,53 @@ def test_restart_seeds_day_pnl_and_losses_from_journal_and_writes_activity(monke
     assert act.exists()
     events = json.load(open(act))["events"]
     assert any(e["type"] == "session" for e in events) and any(e["type"] == "log" for e in events)
+
+
+# ---------------------------------------------------------------------------
+# several instruments
+# ---------------------------------------------------------------------------
+
+def test_two_instruments_share_one_position_and_the_weaker_yields(monkeypatch, tmp_path):
+    """NIFTY and BANKNIFTY on the same (identical) data: both engines run, the same setup fires
+    on both at 10:30, exactly one position opens, the other is logged as yielded, and the
+    second instrument carries scaled thresholds and its own lot size from the instrument master."""
+    data = make_day(date=str(TODAY), n=75, step=0.0)
+    orig = vh.VwapEngine.on_candle
+    entered = []
+
+    def fire_once(self, s, f):
+        r = orig(self, s, f)
+        if s["timestamp"].time() == datetime.time(10, 30) and self.governor is not None and self.pending is None \
+                and self.governor.holder() is None and not any(x["valid"] for x in self.signals):
+            # Hand the governor a valid plan as the detectors would: BANKNIFTY's is the stronger one.
+            rr = 3.0 if self.symbol == "BANKNIFTY" else 2.5
+            risk = 30.0
+            plan = {"valid": True, "reject_reason": "", "picture": 2, "dir": -1, "entry": s["close"],
+                    "stop": s["close"] + risk, "hard_stop": s["close"] + risk + 15, "target1": s["close"] - rr * risk,
+                    "target2": None, "lots": 1, "risk": risk, "reward": rr * risk, "symbol": self.symbol,
+                    "zone": {"low": s["close"], "high": s["close"], "confirmations": 2, "is_vwap": True}}
+            self.pending = {"plan": plan, "ts": s["timestamp"], "bar": len(self.day.spot) - 1, "bias": "SELL"}
+        return r
+    monkeypatch.setattr(vh.VwapEngine, "on_candle", fire_once)
+    engine, printed, tsl = _run(monkeypatch, tmp_path, datetime.time(10, 20), data, paper=True, publish_delay=0,
+                                instruments={"NIFTY": {}, "BANKNIFTY": {"point_scale": 2.5}})
+    by = {e.symbol: e for e in _run.engines}
+    assert set(by) == {"NIFTY", "BANKNIFTY"}
+    assert float(by["BANKNIFTY"].cfg["max_stop"]) == 125.0 and float(by["NIFTY"].cfg["max_stop"]) == 50.0
+    assert int(by["BANKNIFTY"].cfg["lot_size"]) == 30                 # from the fake instrument master
+    assert any("Futures contract for BANKNIFTY" in p and "BANKNIFTY XYZ FUT" in p for p in printed)
+    # exactly one entry, on the stronger setup
+    taken = [x for e in by.values() for x in e.signals if x["valid"]]
+    assert len(taken) == 1 and taken[0]["symbol"] == "BANKNIFTY"
+    yielded = [x for x in by["NIFTY"].signals if "yielded to BANKNIFTY" in x["reject_reason"]]
+    assert len(yielded) == 1
+    assert any("2 setups on this candle; taking BANKNIFTY" in p for p in printed)
+    assert sum(len(e.trades) for e in by.values()) == 1
+    # both symbols' candles were requested from the broker, and the CSVs carry the symbol column
+    assert "BANKNIFTY" in tsl.requested and "BANKNIFTY XYZ FUT" in tsl.requested
+    sig = pd.read_csv(tmp_path / "signals.csv")
+    assert set(sig["symbol"]) == {"NIFTY", "BANKNIFTY"}
+    tr = pd.read_csv(tmp_path / "trades.csv")
+    assert list(tr["symbol"]) == ["BANKNIFTY"]
+    alert = [p for p in printed if "ALERT" in p and "BANKNIFTY SELL" in p]
+    assert alert, [p for p in printed if "ALERT" in p]

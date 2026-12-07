@@ -2,7 +2,25 @@
 # hard-coded in the detectors. Values are starting defaults, not tuned.
 
 # ---- instrument / data ----
-symbol: NIFTY
+symbol: NIFTY                  # the index when `instruments` below is empty
+
+# ---- several indices at once ----
+# Every index listed here runs its own VWAP engine on its own futures/spot candles. They share
+# the day's limits (max_trades_per_day, max_losses_per_day, max_daily_loss) and hold at most one
+# position at a time. When two indices fire on the same candle the stronger setup is taken
+# (higher reward-to-risk, then zone confirmations, then the tighter stop) and the other is
+# logged as "yielded to ...". The point-based thresholds (slope_min, zone_merge, touch_tolerance,
+# stop_buffer, hard_stop_extra, max_stop, impulse_min, trail_*_points) are tuned for NIFTY;
+# point_scale multiplies them for a bigger index unless the key is overridden explicitly.
+# Lot sizes come from Dhan's instrument master at the start of each day. Set instruments: {} to
+# run only `symbol`.
+instruments:
+  NIFTY: {}
+  BANKNIFTY:
+    point_scale: 2.5             # BANKNIFTY ~64,000 vs NIFTY ~25,800 (Dec 2026): 2.48x the points
+    lot_size: 30                 # fallback until the instrument master is read; monthly expiry only
+    manual_supports: []          # BANKNIFTY prices; the top-level manual_* lists are NIFTY's only
+    manual_resistances: []
 timeframe: "5"                 # Dhan intraday timeframe (minutes, as string)
 candle_minutes: 5
 poll_seconds: 3                # live mode: poll Dhan this often; decisions only on closed candles

@@ -79,7 +79,7 @@ class TradeModeSwitch:
 # Trade journal
 # =============================================================================
 
-JOURNAL_FIELDS = ("entry_time", "exit_time", "picture", "dir", "fill", "exit_fill", "stop", "target1", "lots",
+JOURNAL_FIELDS = ("symbol", "entry_time", "exit_time", "picture", "dir", "fill", "exit_fill", "stop", "target1", "lots",
                   "points", "rupees", "exit_reason", "structure", "legs", "amount", "charges", "rupee_model",
                   "exit_strategy", "execution")
 
@@ -305,90 +305,119 @@ class DashboardState:
         """Header line for the loop's situation: waiting for open, market closed, login failed."""
         self.notice = str(text or "")
 
-    def publish(self, engine, now, spot_ltp=None, option_live=None, alert=None, fut_symbol=None, live_candle=None):
-        day = engine.day
-        snap = {"mode": self.switch.mode, "status": status_of(engine, now, self.cfg),
-                "updated": now, "symbol": self.cfg.get("symbol", "NIFTY"), "fut_symbol": fut_symbol,
-                "spot_ltp": spot_ltp, "alert": alert, "log": list(self.log_lines),
-                "live_candle": live_candle}
-        if day is None:
-            snap.update({"candles": [], "vwap": [], "levels": [], "range": None, "position": None,
-                         "option": None, "trades": [], "signals": [], "day_pnl": 0.0})
-        else:
-            ind = getattr(engine, "last_ind", None) or {}
-            vwaps = getattr(day, "vwap_spot", [])
-            snap["candles"] = [{"t": c["timestamp"], "o": c["open"], "h": c["high"], "l": c["low"], "c": c["close"]}
-                               for c in day.spot]
-            snap["vwap"] = list(vwaps)
-            snap["levels"] = engine.current_levels(ind) if ind else list(day.levels)
-            snap["range"] = ({"high": ind.get("or_high"), "low": ind.get("or_low"), "complete": bool(ind.get("or_complete")),
-                              "start": self.cfg["opening_range_start"], "end": self.cfg["opening_range_end"]}
-                             if ind.get("or_high") is not None else None)
-            p = day.position
-            if p is not None:
-                opt = p.get("option") or {}
-                legs = []
-                for l in opt.get("legs", []):
-                    live = (option_live or {}).get(l["symbol"])
-                    sf = (opt.get("safety") or {}).get(l["symbol"]) or {}
-                    legs.append({"side": l["side"], "symbol": l["symbol"], "type": l["type"],
-                                 "entry": l["entry"], "ltp": live,
-                                 "broker_stop": sf.get("stop_loss"), "broker_target": sf.get("target")})
-                unreal = None
-                if legs and all(l["ltp"] is not None for l in legs):
-                    unreal = legs_pnl(opt["legs"], {l["symbol"]: l["ltp"] for l in legs}, opt["lot_size"], p["lots_open"])
-                snap["position"] = {"dir": p["dir"], "side": "BUY" if p["dir"] == 1 else "SELL",
-                                    "picture": picture_label(p["picture"]), "entry": p["fill"],
-                                    "entry_time": p["entry_time"], "stop": p["stop"], "target1": p["target1"],
-                                    "target2": p["target2"], "lots": p["lots"], "lots_open": p["lots_open"],
-                                    "half_booked": p["half_booked"], "trailing": bool(p.get("trailing")),
-                                    "hwm": p.get("hwm"), "exit_strategy": p.get("exit_strategy", ""),
-                                    "execution": opt.get("execution", "paper")
-                                    if opt else ("unpriced: " + str(p.get("unpriced_reason")))}
-                snap["option"] = ({"structure": STRUCTURE_LABELS.get(opt["structure"], opt["structure"]),
-                                   "legs": legs, "lot_size": opt["lot_size"], "lots": p["lots_open"],
-                                   "amount": opt.get("amount"), "amount_kind": opt.get("amount_kind"),
-                                   "unrealised": unreal} if opt else None)
-            else:
-                snap["position"] = None
-                snap["option"] = None
-            sigs = [x for x in engine.signals if pd.Timestamp(x["timestamp"]).date() == day.date]
-            snap["signals"] = [{"time": x["timestamp"], "picture": picture_label(x["picture"]),
-                                "side": "BUY" if x["dir"] == 1 else "SELL", "bias": x.get("bias"),
-                                "entry": x.get("entry"), "stop": x.get("stop"), "target1": x.get("target1"),
-                                "risk": x.get("risk"), "reward": x.get("reward"), "lots": x.get("lots"),
-                                "valid": bool(x["valid"]), "reject_reason": x.get("reject_reason") or "",
-                                "zone_low": x.get("zone_low"), "zone_high": x.get("zone_high"),
-                                "confirmations": x.get("confirmations")} for x in sigs]
+    def publish(self, engines, now, spot_ltp=None, option_live=None, alert=None, fut_symbol=None, live_candle=None):
+        """`engines`: one VwapEngine or {symbol: VwapEngine}. spot_ltp, fut_symbol and live_candle may
+        be scalars (single instrument) or {symbol: value}."""
+        if not isinstance(engines, dict):
+            engines = {getattr(engines, "symbol", self.cfg.get("symbol", "NIFTY")): engines}
+        symbols = list(engines)
+
+        def per(v, sym):
+            if isinstance(v, dict) and (set(v) & set(symbols)):
+                return v.get(sym)
+            return v if len(symbols) == 1 else None
+
+        inst = {}
+        for sym, e in engines.items():
+            inst[sym] = self._instrument_snapshot(e, now, per(spot_ltp, sym), option_live,
+                                                  per(fut_symbol, sym), per(live_candle, sym))
+        # The headline instrument: the one holding a position, else the first.
+        selected = next((sym for sym in symbols if inst[sym]["position"] is not None), symbols[0])
+        snap = dict(inst[selected])
+        snap.update({"mode": self.switch.mode, "updated": now, "alert": alert, "log": list(self.log_lines),
+                     "symbols": symbols, "selected": selected, "instruments": inst})
+        # Trades and P&L for the day across every instrument.
+        dates = [e.day.date for e in engines.values() if e.day is not None]
+        if dates:
+            date = dates[0]
             if self.journal is not None:
                 # The journal holds the day's real, priced trades across restarts (replayed trades are
                 # unpriced reconstructions and are not recorded there).
-                todays = self.journal.day(str(day.date))["trades"]
-                snap["trades"] = [{"entry_time": t["entry_time"], "exit_time": t["exit_time"],
-                                   "picture": picture_label(t["picture"]), "side": "BUY" if t["dir"] == 1 else "SELL",
-                                   "structure": STRUCTURE_LABELS.get(t.get("structure"), t.get("structure")) or "",
-                                   "legs": t.get("legs", ""), "lots": t["lots"], "points": t["points"],
-                                   "charges": t.get("charges"), "rupees": t["rupees"], "exit_reason": t["exit_reason"],
-                                   "model": t.get("rupee_model", ""), "exit_strategy": t.get("exit_strategy", "")}
-                                  for t in todays]
+                todays = self.journal.day(str(date))["trades"]
             else:
-                todays = [t for t in engine.trades if t["date"] == day.date]
-                snap["trades"] = [{"entry_time": t["entry_time"], "exit_time": t["exit_time"],
-                                   "picture": picture_label(t["picture"]), "side": "BUY" if t["dir"] == 1 else "SELL",
-                                   "structure": STRUCTURE_LABELS.get(t.get("structure"), t.get("structure")) or "",
-                                   "legs": t.get("legs", ""), "lots": t["lots"], "points": t["points"],
-                                   "charges": t.get("charges"), "rupees": t["rupees"], "exit_reason": t["exit_reason"],
-                                   "model": t.get("rupee_model", ""), "exit_strategy": t.get("exit_strategy", "")}
-                                  for t in todays]
-            snap["day_pnl"] = day.pnl
+                todays = sorted((t for e in engines.values() for t in e.trades if t["date"] == date),
+                                key=lambda t: (str(t["entry_time"]), str(t["exit_time"])))
+            snap["trades"] = [self._trade_row(t, symbols[0]) for t in todays]
+            snap["day_pnl"] = float(sum(e.day.pnl for e in engines.values() if e.day is not None))
+        else:
+            snap["trades"], snap["day_pnl"] = [], 0.0
         with self._lock:
             self._snap = _jsonable(snap)
+
+    @staticmethod
+    def _trade_row(t, default_symbol):
+        return {"symbol": t.get("symbol") or default_symbol,
+                "entry_time": t["entry_time"], "exit_time": t["exit_time"],
+                "picture": picture_label(t["picture"]), "side": "BUY" if t["dir"] == 1 else "SELL",
+                "structure": STRUCTURE_LABELS.get(t.get("structure"), t.get("structure")) or "",
+                "legs": t.get("legs", ""), "lots": t["lots"], "points": t["points"],
+                "charges": t.get("charges"), "rupees": t["rupees"], "exit_reason": t["exit_reason"],
+                "model": t.get("rupee_model", ""), "exit_strategy": t.get("exit_strategy", "")}
+
+    def _instrument_snapshot(self, engine, now, spot_ltp, option_live, fut_symbol, live_candle):
+        cfg = engine.cfg
+        day = engine.day
+        snap = {"status": status_of(engine, now, cfg), "symbol": getattr(engine, "symbol", cfg.get("symbol", "NIFTY")),
+                "fut_symbol": fut_symbol, "spot_ltp": spot_ltp, "live_candle": live_candle,
+                "lot_size": int(cfg.get("lot_size") or 0), "max_stop": float(cfg.get("max_stop") or 0)}
+        if day is None:
+            snap.update({"candles": [], "vwap": [], "levels": [], "range": None, "position": None,
+                         "option": None, "signals": [], "day_pnl": 0.0})
+            return snap
+        ind = getattr(engine, "last_ind", None) or {}
+        vwaps = getattr(day, "vwap_spot", [])
+        snap["candles"] = [{"t": c["timestamp"], "o": c["open"], "h": c["high"], "l": c["low"], "c": c["close"]}
+                           for c in day.spot]
+        snap["vwap"] = list(vwaps)
+        snap["levels"] = engine.current_levels(ind) if ind else list(day.levels)
+        snap["range"] = ({"high": ind.get("or_high"), "low": ind.get("or_low"), "complete": bool(ind.get("or_complete")),
+                          "start": cfg["opening_range_start"], "end": cfg["opening_range_end"]}
+                         if ind.get("or_high") is not None else None)
+        p = day.position
+        if p is not None:
+            opt = p.get("option") or {}
+            legs = []
+            for l in opt.get("legs", []):
+                live = (option_live or {}).get(l["symbol"])
+                sf = (opt.get("safety") or {}).get(l["symbol"]) or {}
+                legs.append({"side": l["side"], "symbol": l["symbol"], "type": l["type"],
+                             "entry": l["entry"], "ltp": live,
+                             "broker_stop": sf.get("stop_loss"), "broker_target": sf.get("target")})
+            unreal = None
+            if legs and all(l["ltp"] is not None for l in legs):
+                unreal = legs_pnl(opt["legs"], {l["symbol"]: l["ltp"] for l in legs}, opt["lot_size"], p["lots_open"])
+            snap["position"] = {"dir": p["dir"], "side": "BUY" if p["dir"] == 1 else "SELL",
+                                "picture": picture_label(p["picture"]), "entry": p["fill"],
+                                "entry_time": p["entry_time"], "stop": p["stop"], "target1": p["target1"],
+                                "target2": p["target2"], "lots": p["lots"], "lots_open": p["lots_open"],
+                                "half_booked": p["half_booked"], "trailing": bool(p.get("trailing")),
+                                "hwm": p.get("hwm"), "exit_strategy": p.get("exit_strategy", ""),
+                                "execution": opt.get("execution", "paper")
+                                if opt else ("unpriced: " + str(p.get("unpriced_reason")))}
+            snap["option"] = ({"structure": STRUCTURE_LABELS.get(opt["structure"], opt["structure"]),
+                               "legs": legs, "lot_size": opt["lot_size"], "lots": p["lots_open"],
+                               "amount": opt.get("amount"), "amount_kind": opt.get("amount_kind"),
+                               "unrealised": unreal} if opt else None)
+        else:
+            snap["position"] = None
+            snap["option"] = None
+        sigs = [x for x in engine.signals if pd.Timestamp(x["timestamp"]).date() == day.date]
+        snap["signals"] = [{"time": x["timestamp"], "picture": picture_label(x["picture"]),
+                            "side": "BUY" if x["dir"] == 1 else "SELL", "bias": x.get("bias"),
+                            "entry": x.get("entry"), "stop": x.get("stop"), "target1": x.get("target1"),
+                            "risk": x.get("risk"), "reward": x.get("reward"), "lots": x.get("lots"),
+                            "valid": bool(x["valid"]), "reject_reason": x.get("reject_reason") or "",
+                            "zone_low": x.get("zone_low"), "zone_high": x.get("zone_high"),
+                            "confirmations": x.get("confirmations")} for x in sigs]
+        snap["day_pnl"] = day.pnl
+        return snap
 
     def snapshot(self):
         with self._lock:
             snap = copy.deepcopy(self._snap)
         snap["mode"] = self.switch.mode          # always current, not as of the last publish
         snap["exit_strategy"] = str(self.cfg.get("exit_strategy", "hybrid")).lower()
+        snap["max_trades_per_day"] = int(self.cfg.get("max_trades_per_day", 0) or 0)
         snap["journal"] = self.journal.days() if self.journal is not None else []
         snap["notice"] = self.notice
         snap["log"] = snap.get("log") or list(self.log_lines)

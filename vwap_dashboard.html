@@ -159,6 +159,7 @@
 <body>
 <header>
   <div class="brand"><h1>VWAP intraday</h1><span class="sym" id="sym"></span></div>
+  <div id="tabs" class="seg tabs" title="Instrument shown in the chart, setups and position panels" style="display:none"></div>
   <span id="status" class="pill s-waiting"><span class="dot"></span><span id="statustxt">waiting</span></span>
   <div class="meta"><span>Spot <b class="num" id="spot">–</b></span><span>VWAP <b class="num" id="vwaphd">–</b></span><span id="updated" class="muted"></span></div>
   <div class="controls">
@@ -235,8 +236,36 @@ function statusClass(s) {
 
 async function poll() { try { const r = await fetch('/api/state'); state = await r.json(); render(); } catch (e) { } }
 
+let pickedSym = null;               // instrument tab the user clicked; null = follow the one in position
+let view = null;                    // state merged with the selected instrument's snapshot
+function selectedView(s) {
+  const inst = s.instruments || {};
+  const syms = s.symbols || Object.keys(inst);
+  const sel = (pickedSym && inst[pickedSym]) ? pickedSym : (s.selected || syms[0]);
+  const v = Object.assign({}, s, inst[sel] || {});
+  v.trades = s.trades; v.day_pnl = s.day_pnl; v.sel = sel; v.syms = syms; v.multi = syms.length > 1;
+  return v;
+}
+function renderTabs(s) {
+  const el = $('tabs');
+  if (!s.multi) { el.style.display = 'none'; return; }
+  el.style.display = '';
+  const inst = s.instruments || {};
+  const html = s.syms.map(sym => {
+    const i = inst[sym] || {}; const pos = i.position;
+    const badge = pos ? `<span class="tag ${pos.side.toLowerCase()}" style="margin-left:6px">${pos.side}</span>` : '';
+    return `<button data-sym="${sym}" class="${sym === s.sel ? 'on' : ''}">${sym}${badge}</button>`;
+  }).join('');
+  if (el.dataset.html !== html) {
+    el.innerHTML = html; el.dataset.html = html;
+    el.querySelectorAll('button').forEach(b => b.addEventListener('click', () => { pickedSym = b.dataset.sym; render(); }));
+  }
+}
+
 function render() {
-  const s = state; if (!s) return;
+  if (!state) return;
+  const s = view = selectedView(state);
+  renderTabs(s);
   $('sym').textContent = (s.symbol || '') + (s.fut_symbol ? ' · ' + s.fut_symbol : '');
   $('statustxt').textContent = s.status; $('status').className = 'pill ' + statusClass(s.status);
   const lastVwap = (s.vwap || []).filter(v => v != null).slice(-1)[0];
@@ -257,7 +286,7 @@ function render() {
   $('k-pnl').textContent = rup(s.day_pnl); $('k-pnl').className = 'val num ' + cls(s.day_pnl);
   $('k-pnl-sub').textContent = t.length ? `${wins} win${wins === 1 ? '' : 's'} · ${priced.length - wins} loss${priced.length - wins === 1 ? '' : 'es'}` + (t.length - priced.length ? ` · ${t.length - priced.length} unpriced` : '') : 'no trades yet';
   $('k-trades').textContent = t.length;
-  $('k-trades-sub').textContent = t.length ? `win rate ${Math.round(100 * wins / Math.max(1, priced.length))}% · charges ${fmt(t.reduce((a, x) => a + (x.charges || 0), 0), 0)}` : 'limit 3 per day';
+  $('k-trades-sub').textContent = t.length ? `win rate ${Math.round(100 * wins / Math.max(1, priced.length))}% · charges ${fmt(t.reduce((a, x) => a + (x.charges || 0), 0), 0)}` : (s.max_trades_per_day ? `limit ${s.max_trades_per_day} per day` + (s.multi ? ' across indices' : '') : '–');
   if (spot != null && lastVwap != null) {
     const d = spot - lastVwap;
     $('k-dist').textContent = (d >= 0 ? '+' : '−') + fmt(Math.abs(d), 1) + ' pts';
@@ -306,8 +335,9 @@ function render() {
     }).join('') + '</tbody></table>' : '<div class="empty">no formation has fired yet</div>';
 
   // Trades
-  $('trades').innerHTML = t.length ? `<table><thead><tr><th class="l">Entry</th><th class="l">Exit</th><th class="l">Trade</th><th class="l">Strategy</th><th class="l">Option</th><th>Lots</th><th>Points</th><th>Charges</th><th>P&amp;L</th><th class="l">Exit</th></tr></thead><tbody>` +
-    t.map(x => `<tr><td class="num">${x.entry_time.slice(0, 5)}</td><td class="num">${x.exit_time.slice(0, 8)}</td><td class="l"><span class="tag ${x.side.toLowerCase()}">${x.side}</span> ${esc(x.picture.replace(/ \(picture \d\)/, ''))}</td><td class="l">${esc(x.exit_strategy || '')}</td><td class="l">${esc(x.structure)}</td><td class="num">${x.lots}</td><td class="num">${fmt(x.points)}</td><td class="num">${fmt(x.charges)}</td><td class="num ${cls(x.rupees)}">${rup(x.rupees)}</td><td class="l muted">${esc(x.exit_reason)}</td></tr>`).join('') + '</tbody></table>'
+  const symCol = s.multi;
+  $('trades').innerHTML = t.length ? `<table><thead><tr><th class="l">Entry</th><th class="l">Exit</th>${symCol ? '<th class="l">Index</th>' : ''}<th class="l">Trade</th><th class="l">Strategy</th><th class="l">Option</th><th>Lots</th><th>Points</th><th>Charges</th><th>P&amp;L</th><th class="l">Exit</th></tr></thead><tbody>` +
+    t.map(x => `<tr><td class="num">${x.entry_time.slice(0, 5)}</td><td class="num">${x.exit_time.slice(0, 8)}</td>${symCol ? '<td class="l strong">' + esc(x.symbol || '') + '</td>' : ''}<td class="l"><span class="tag ${x.side.toLowerCase()}">${x.side}</span> ${esc(x.picture.replace(/ \(picture \d\)/, ''))}</td><td class="l">${esc(x.exit_strategy || '')}</td><td class="l">${esc(x.structure)}</td><td class="num">${x.lots}</td><td class="num">${fmt(x.points)}</td><td class="num">${fmt(x.charges)}</td><td class="num ${cls(x.rupees)}">${rup(x.rupees)}</td><td class="l muted">${esc(x.exit_reason)}</td></tr>`).join('') + '</tbody></table>'
     : '<div class="empty">no trades yet</div>';
   $('daypnl').textContent = rup(s.day_pnl); $('daypnl').className = 'num ' + cls(s.day_pnl);
 
@@ -325,7 +355,7 @@ const cv = $('chart'); const ctx = cv.getContext('2d');
 let geom = null;
 function niceStep(range, target) { const raw = range / target; const p = Math.pow(10, Math.floor(Math.log10(raw))); for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= raw) return m * p; return 10 * p; }
 function draw() {
-  const s = state; if (!s) return;
+  const s = view; if (!s) return;
   const dpr = window.devicePixelRatio || 1;
   const W = cv.clientWidth, H = cv.clientHeight;
   if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
@@ -451,12 +481,12 @@ function draw() {
 function roundRect(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
 
 cv.addEventListener('pointermove', e => {
-  if (!geom || !state || !state.candles.length) return;
+  if (!geom || !view || !view.candles.length) return;
   const r = cv.getBoundingClientRect(); const mx = e.clientX - r.left, my = e.clientY - r.top;
   const i = Math.round((mx - geom.padL) / geom.slot - 0.5);
-  if (i < 0 || i >= state.candles.length) { hoverIdx = null; $('tip').style.display = 'none'; draw(); return; }
+  if (i < 0 || i >= view.candles.length) { hoverIdx = null; $('tip').style.display = 'none'; draw(); return; }
   hoverIdx = i; draw();
-  const c = state.candles[i], v = (state.vwap || [])[i], prev = state.candles[i - 1];
+  const c = view.candles[i], v = (view.vwap || [])[i], prev = view.candles[i - 1];
   const chg = prev ? c.c - prev.c : c.c - c.o;
   const vwapCss = getComputedStyle(document.documentElement).getPropertyValue('--vwap');
   $('tip').innerHTML = `<div class="t">${c.t.slice(11, 16)} · 5 min</div>` +

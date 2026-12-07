@@ -227,6 +227,52 @@ expires daily; regenerate it in Dhan and restart. Telegram delivery is currently
   and a fake clock (late-published candles, mid-day restart, feed outage
   before square-off, paper mode).
 
+## Several indices (NIFTY and BANKNIFTY)
+
+`instruments:` in the config lists the indices to run. Each one gets its own
+`VwapEngine` fed its own spot and futures candles, its own option pricer
+(ATM/OTM strikes of that index), its own futures contract and its own lot size,
+read from Dhan's instrument master at the start of every day. Everything that is
+shared sits in one `DayGovernor`:
+
+- **One position at a time.** While any index is in a trade, the other engines
+  do not even plan; their detectors are skipped until the position closes.
+- **Shared day limits.** `max_trades_per_day`, `max_losses_per_day` and
+  `max_daily_loss` count every index together. Two trades a day means two in
+  total, whichever indices they are on.
+- **Strongest entry wins.** Valid plans are not entered inside the engine any
+  more; they are parked and, once every index's candle for that time has been
+  processed, the governor ranks them by reward-to-risk, then zone
+  confirmations (level plus VWAP beats a lone level), then the tighter stop. The
+  winner is entered and the others are logged as rejected with
+  `yielded to BANKNIFTY (R:R 2.20 vs 3.00)`. If one index's candle has not been
+  published yet, the others' are held for up to `candle_sync_wait_seconds` so
+  the comparison still happens.
+
+**Point thresholds scale.** `slope_min`, `zone_merge`, `touch_tolerance`,
+`stop_buffer`, `hard_stop_extra`, `max_stop`, `impulse_min` and the three
+`trail_*_points` are NIFTY-sized. For another index set `point_scale` (BANKNIFTY
+at about 64,000 against NIFTY's 25,800 is 2.5) and every one of them is
+multiplied, unless you override the key itself under that instrument. Rupee
+settings (`risk_per_trade`, the loss caps) and premium settings
+(`option_slippage_points`) are not scaled. The top-level `manual_supports` and
+`manual_resistances` are prices of `symbol` (NIFTY) and apply to it only; give
+another index its own lists under its `instruments` entry. The per-instrument config is a live
+view over the base config, so the dashboard's exit-strategy toggle applies to all
+indices at once.
+
+Every row in `signals.csv`, `trades.csv`, the journal and the activity file now
+carries a `symbol` column. Alert lines name the index. The dashboard grows a tab
+strip when more than one index runs: the chart, setups, position and option
+panels show the selected index (it follows the one in a trade unless you pick
+another), while Today's trades and the day P&L cover all of them.
+
+BANKNIFTY notes: NSE lists only monthly expiries, so `option_expiry_index: 0`
+picks the current month; the lot size (30 at the time of writing) is taken from
+the instrument master each morning, the config value is only a fallback.
+SENSEX is not wired yet: it trades on BSE (futures `BSE`, options `BFO`) and
+needs the exchange carried through the data, order and charge code.
+
 ## Configuration
 
 Every threshold lives in `vwap_config.yaml` (defaults in `DEFAULT_CONFIG`
@@ -248,7 +294,9 @@ the spec:
 | `poll_seconds` | Live: continuous polling interval (default 3 s). |
 | `boundary_offset_seconds` | Live: a poll is always placed this long after each candle close, and never inside that window (default 1 s). |
 | `manual_supports`, `manual_resistances` | Extra support and resistance prices you supply by hand, as two YAML lists. Merged into the level pool in every `levels_mode`, so they act as zones, stop anchors and targets exactly like the previous-day and opening-range levels. The pool is undirected: a support that price has fallen through is used as resistance, and vice versa. Applied to every day of a backtest. |
-| `levels_file`, `output_dir`, `symbol`, `timeframe` | Paths and instrument. |
+| `instruments` | `{SYMBOL: {overrides}}` to run several indices at once (default `NIFTY` and `BANKNIFTY`). Each gets its own engine; an override may be any key or `point_scale`. See "Several indices". |
+| `candle_sync_wait_seconds` | Several indices: how long (10 s) to hold one index's newly closed candle when another index's candle for the same time has not been published yet, so same-candle setups are ranked together. |
+| `levels_file`, `output_dir`, `symbol`, `timeframe` | Paths and instrument (`symbol` is used when `instruments` is empty). |
 
 ## Input files (backtest)
 
@@ -389,6 +437,8 @@ managed from each candle's high and low at the level, until the loop is live.
 | `zone_low`, `zone_high`, `confirmations` | The zone that triggered; 2 means level and VWAP merged. |
 
 ### trades.csv (one row per completed trade)
+
+Both CSVs start with a `symbol` column (the index the row belongs to).
 
 | Column | Meaning |
 |---|---|

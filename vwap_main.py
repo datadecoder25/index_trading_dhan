@@ -23,6 +23,7 @@ Backtest mode:
 """
 import argparse
 import datetime
+import itertools
 import os
 import time
 import traceback
@@ -30,7 +31,7 @@ import traceback
 import pandas as pd
 
 from vwap_helper import (
-    VwapEngine, load_config, log, to_time, now_ist, get_spot_ltp, place_option_orders, OrderError,
+    VwapEngine, DayGovernor, instrument_configs, index_lot_size, load_config, log, to_time, now_ist, get_spot_ltp, place_option_orders, OrderError,
     place_market_order, place_super_order_leg, modify_safety_legs, modify_safety_stop, cancel_safety_legs,
     safety_leg_fired,
     format_alert, format_exit, send_alert,
@@ -411,7 +412,8 @@ def run_live(cfg, paper=False, dashboard=None, switch=None, keep_alive=True):
         if not row.get("replay"):
             side = "SELL" if row["dir"] == -1 else "BUY"
             outcome = "TAKEN" if row["valid"] else f"rejected: {row['reject_reason']}"
-            activity.record("signal", f"{side} picture {row['picture']} {outcome}", row, when=now_ist())
+            activity.record("signal", f"{row.get('symbol', '')} {side} picture {row['picture']} {outcome}".strip(),
+                            row, when=now_ist())
 
     def on_trade(row):
         journal.record(row)
@@ -419,10 +421,11 @@ def run_live(cfg, paper=False, dashboard=None, switch=None, keep_alive=True):
             activity.record("trade", f"{row['exit_reason']} -> {row['rupees']}", row, when=now_ist())
 
     def on_exit(row, ts):
+        e = engines[row["symbol"]]
         if paper:
-            send_alert(tsl, cfg, format_exit(row, ts, engine.day.pnl, engine.day.position["dir"]))
-            write_trades_csv(os.path.join(out_dir, "trades.csv"), engine.trades)
-        if not engine.replay:
+            send_alert(tsl, cfg, format_exit(row, ts, governor.totals()["pnl"], e.day.position["dir"]))
+            write_outputs()
+        if not e.replay:
             activity.record("exit", f"{row['reason']} {row['lots']} lot(s) at {row['exit_fill']:.2f}",
                             {k: row.get(k) for k in ("lots", "exit_fill", "points", "rupees", "reason", "legs", "charges")},
                             when=now_ist())
@@ -449,10 +452,16 @@ def run_live(cfg, paper=False, dashboard=None, switch=None, keep_alive=True):
             dashboard.set_notice(text)
 
     tsl = _connect_dhan(notice, retry_seconds=int(cfg.get("login_retry_seconds", 300)))
-    pricer = TradePricer(tsl, cfg, switch)
-    engine = VwapEngine(cfg, on_alert=on_alert, on_exit=on_exit, on_trade=on_trade, on_signal=on_signal, pricer=pricer)
-    activity.record("session", f"started in {switch.mode.upper()} mode, exit strategy {cfg.get('exit_strategy')}",
-                    when=now_ist())
+    # One engine (and one option pricer) per index. All of them share the day's limits and one
+    # position through the governor, which also ranks setups that fire on the same candle.
+    icfgs = instrument_configs(cfg)
+    symbols = list(icfgs)
+    pricers = {sym: TradePricer(tsl, icfg, switch) for sym, icfg in icfgs.items()}
+    engines = {sym: VwapEngine(icfg, on_alert=on_alert, on_exit=on_exit, on_trade=on_trade, on_signal=on_signal,
+                               pricer=pricers[sym]) for sym, icfg in icfgs.items()}
+    governor = DayGovernor(cfg, engines)
+    activity.record("session", f"started in {switch.mode.upper()} mode, exit strategy {cfg.get('exit_strategy')}, "
+                                f"instruments {', '.join(symbols)}", when=now_ist())
     def _mode_changed(m):
         log(f"TRADE MODE is now {m.upper()}"
             + (" - real MARKET orders will be placed for new entries and their exits" if m == "live" else ""))
@@ -461,79 +470,135 @@ def run_live(cfg, paper=False, dashboard=None, switch=None, keep_alive=True):
     log(f"Trade mode: {switch.mode.upper()} ({'simulated fills on real quotes, no orders' if switch.mode == 'paper' else 'REAL ORDERS'}); "
         f"candles polled every {poll}s; "
         f"{'exits on spot LTP every ' + str(tick_every) + 's while in a position' if tick_mode else 'candle-close exits'}")
+    log(f"Instruments: {', '.join(symbols)}; shared limits: {cfg['max_trades_per_day']} trade(s), "
+        f"{cfg['max_losses_per_day']} loss(es), {cfg['max_daily_loss']:.0f} rupees per day; one position at a time")
+    for sym, icfg in icfgs.items():
+        if len(symbols) > 1:
+            log(f"  {sym}: max stop {float(icfg['max_stop']):g}, stop buffer {float(icfg['stop_buffer']):g}, "
+                f"touch {float(icfg['touch_tolerance']):g}, slope {float(icfg['slope_min']):g}, "
+                f"impulse {float(icfg['impulse_min']):g}, trail {float(icfg['trail_start_points']):g}/"
+                f"{float(icfg['trail_distance_points']):g}/{float(icfg['trail_step_points']):g} pts")
     if not paper:
         log("Alert mode: plans only, exits are not reported")
 
-    last_spot_ltp = None
+    last_spot_ltp = None               # {symbol: ltp} while a position is on
     option_live = None
-    live_candle = None
+    live_candles = {sym: None for sym in symbols}
+
+    def all_trades():
+        return sorted((t for e in engines.values() for t in e.trades),
+                      key=lambda t: (str(t["date"]), str(t["entry_time"]), str(t["exit_time"])))
+
+    def all_signals():
+        return sorted((x for e in engines.values() for x in e.signals), key=lambda x: pd.Timestamp(x["timestamp"]))
+
+    def write_outputs():
+        write_signals_csv(os.path.join(out_dir, "signals.csv"), all_signals())
+        write_trades_csv(os.path.join(out_dir, "trades.csv"), all_trades())
 
     def publish(alert=None):
         if dashboard is None:
             return
         try:
-            spot = last_spot_ltp if last_spot_ltp is not None else (live_candle["c"] if live_candle else None)
-            dashboard.publish(engine, now_ist(), spot_ltp=spot, option_live=option_live,
-                              alert=alert or pricer.last_error, fut_symbol=fut_symbol, live_candle=live_candle)
+            err = next((p.last_error for p in pricers.values() if p.last_error), None)
+            dashboard.publish(engines, now_ist(), spot_ltp=last_spot_ltp, option_live=option_live,
+                              alert=alert or err, fut_symbol=fut_symbols, live_candle=live_candles)
         except Exception:
             traceback.print_exc()
 
-    last_ts = None
+    last_ts = {}                       # {symbol: newest candle fed to its engine}
     today = None
-    fut_symbol = None
+    fut_symbols = {}
+    sync_wait = float(cfg.get("candle_sync_wait_seconds", 10))
+    hold = {"ts": None, "since": None}
 
-    def fetch_closed(now):
-        """Closed, aligned candles newer than last_ts. Returns a DataFrame (possibly empty). Also
-        records the candle still forming (for the dashboard only; the engine never sees it)."""
-        nonlocal live_candle
-        spot_df = get_spot_data(tsl, cfg["symbol"], cfg["timeframe"])
-        fut_df = get_fut_data(tsl, cfg["symbol"], cfg["timeframe"], fut_symbol=fut_symbol)
+    def fetch_closed(now, sym):
+        """Closed, aligned candles of `sym` newer than its last_ts. Returns a DataFrame (possibly
+        empty). Also records the candle still forming (for the dashboard only; the engine never sees it)."""
+        spot_df = get_spot_data(tsl, sym, cfg["timeframe"])
+        fut_df = get_fut_data(tsl, sym, cfg["timeframe"], fut_symbol=fut_symbols[sym])
         if spot_df.empty:
-            live_candle = None
+            live_candles[sym] = None
             return pd.DataFrame()
         forming = spot_df[spot_df["timestamp"] + pd.Timedelta(minutes=candle_minutes) > now]
         if len(forming):
             f = forming.iloc[-1]
-            live_candle = {"t": f["timestamp"], "o": float(f["open"]), "h": float(f["high"]),
-                           "l": float(f["low"]), "c": float(f["close"])}
+            live_candles[sym] = {"t": f["timestamp"], "o": float(f["open"]), "h": float(f["high"]),
+                                 "l": float(f["low"]), "c": float(f["close"])}
         else:
-            live_candle = None
+            live_candles[sym] = None
         if fut_df.empty:
             return pd.DataFrame()
         merged, _ = align_spot_fut(spot_df, fut_df)
         closed = merged[merged["timestamp"] + pd.Timedelta(minutes=candle_minutes) <= now]
-        if last_ts is not None:
-            closed = closed[closed["timestamp"] > last_ts]
+        if last_ts.get(sym) is not None:
+            closed = closed[closed["timestamp"] > last_ts[sym]]
         return closed
 
-    def process(closed):
-        nonlocal last_ts
-        n = len(closed)
-        for i, (_, row) in enumerate(closed.iterrows()):
-            spot_c, fut_c = split_merged_row(row)
-            # Everything but the newest candle is history (mid-day start or catch-up): mark its alerts.
-            engine.replay = (i < n - 1)
-            engine.on_candle(spot_c, fut_c)
-            engine.replay = False
-            last_ts = row["timestamp"]
-            pos = engine.day.position
-            status = f"in position dir {pos['dir']} fill {pos['fill']:.2f}" if pos else "flat"
-            log(f"Processed candle {last_ts.strftime('%H:%M')} | {status} | "
-                f"day pnl {engine.day.pnl:.0f} | trades {engine.day.trades}")
-        if n:
-            write_signals_csv(os.path.join(out_dir, "signals.csv"), engine.signals)
-            write_trades_csv(os.path.join(out_dir, "trades.csv"), engine.trades)
-            publish()
+    def fetch_all(now):
+        """{symbol: closed candles}. When one index's newest candle has been published and another's
+        has not yet, that candle is held back for up to candle_sync_wait_seconds so that setups on
+        the same candle are ranked against each other rather than taken first-come."""
+        batches = {sym: fetch_closed(now, sym) for sym in symbols}
+        if len(symbols) > 1:
+            tops = {sym: (df["timestamp"].max() if len(df) else last_ts.get(sym)) for sym, df in batches.items()}
+            known = [t for t in tops.values() if t is not None]
+            newest = max(known) if known else None
+            lagging = [sym for sym, t in tops.items() if newest is not None and (t is None or t < newest)]
+            if lagging:
+                if hold["ts"] != newest:
+                    hold["ts"], hold["since"] = newest, now
+                if (now - hold["since"]).total_seconds() < sync_wait:
+                    for sym in symbols:
+                        if sym not in lagging and len(batches[sym]):
+                            batches[sym] = batches[sym][batches[sym]["timestamp"] < newest]
+                else:
+                    log(f"Candle {newest:%H:%M} still missing for {', '.join(lagging)} after {sync_wait:.0f}s; going ahead")
+            else:
+                hold["ts"] = hold["since"] = None
+        return batches
+
+    def process(batches):
+        rows = []
+        for sym, df in batches.items():
+            for _, row in df.iterrows():
+                rows.append((pd.Timestamp(row["timestamp"]), sym, row))
+        if not rows:
+            return
+        rows.sort(key=lambda r: (r[0], symbols.index(r[1])))
+        newest = rows[-1][0]
+        for ts, grp in itertools.groupby(rows, key=lambda r: r[0]):
+            grp = list(grp)
+            for _, sym, row in grp:
+                spot_c, fut_c = split_merged_row(row)
+                e = engines[sym]
+                # Everything but the newest candle is history (mid-day start or catch-up): mark its alerts.
+                e.replay = ts < newest
+                e.on_candle(spot_c, fut_c)
+                last_ts[sym] = row["timestamp"]
+            governor.resolve()
+            for e in engines.values():
+                e.replay = False
+            h = governor.holder()
+            pos = h.day.position if h is not None else None
+            status = f"in position {h.symbol} dir {pos['dir']} fill {pos['fill']:.2f}" if pos else "flat"
+            tot = governor.totals()
+            syms = ", ".join(sym for _, sym, _ in grp)
+            log(f"Processed candle {ts.strftime('%H:%M')} [{syms}] | {status} | "
+                f"day pnl {tot['pnl']:.0f} | trades {tot['trades']}")
+        write_outputs()
+        publish()
 
     def end_of_session(now):
-        if engine.day is not None and engine.day.position is not None:
-            log("Position still open at session end; force-closing at last known close")
-            engine.force_close(now, "session end")
-            write_trades_csv(os.path.join(out_dir, "trades.csv"), engine.trades)
-        if paper and engine.day is not None:
-            todays = [t for t in engine.trades if t["date"] == engine.day.date]
-            log(f"Paper day summary {engine.day.date}: {len(todays)} trade(s), "
-                f"{engine.day.pnl:.0f} rupees, {engine.day.losses} loss(es)")
+        h = governor.holder()
+        if h is not None:
+            log(f"Position still open at session end on {h.symbol}; force-closing at last known close")
+            h.force_close(now, "session end")
+            write_outputs()
+        if paper and any(e.day is not None for e in engines.values()):
+            tot = governor.totals()
+            date = next(e.day.date for e in engines.values() if e.day is not None)
+            log(f"Paper day summary {date}: {tot['trades']} trade(s), {tot['pnl']:.0f} rupees, {tot['losses']} loss(es)")
 
     session_closed = None          # date whose end_of_session has run
 
@@ -563,60 +628,72 @@ def run_live(cfg, paper=False, dashboard=None, switch=None, keep_alive=True):
 
         if today != now.date():
             today = now.date()
-            last_ts = None
+            last_ts = {}
             try:
-                fut_symbol = current_month_fut_symbol(cfg["symbol"], tsl.instrument_df, today)
-                log(f"Futures contract for {today}: {fut_symbol}")
+                for sym in symbols:
+                    fut_symbols[sym] = current_month_fut_symbol(sym, tsl.instrument_df, today)
+                    log(f"Futures contract for {sym} {today}: {fut_symbols[sym]}")
+                    n = index_lot_size(sym, tsl.instrument_df, today)
+                    if n and n != int(icfgs[sym]["lot_size"]):
+                        log(f"{sym}: lot size {n} from the instrument master (config said {icfgs[sym]['lot_size']})")
+                        icfgs[sym]["lot_size"] = n
             except Exception:
                 traceback.print_exc()
                 time.sleep(poll)
                 today = None
                 continue
-            engine.start_day(today, day_levels_live(tsl, cfg, today))
+            for sym, e in engines.items():
+                e.start_day(today, day_levels_live(tsl, icfgs[sym], today))
             # Restart during the day: the replay below rebuilds positions and counters, but replayed
             # exits are unpriced. Seed realised P&L and the loss count from the journal so the daily
             # loss gates still hold.
             prior = journal.day(str(today))
             if prior["trades"]:
-                engine.day.pnl = float(prior["rupees"])
-                engine.day.losses = int(prior["losses"])
+                for sym, e in engines.items():
+                    mine = [t for t in prior["trades"] if (t.get("symbol") or symbols[0]) == sym]
+                    priced = [float(t["rupees"]) for t in mine if t.get("rupees") is not None]
+                    e.day.pnl = sum(priced)
+                    e.day.losses = sum(1 for r in priced if r < 0)
                 log(f"Restored from journal: {len(prior['trades'])} trade(s) today, {prior['rupees']:.0f} rupees, "
                     f"{prior['losses']} loss(es)")
             publish()
 
         try:
             # Tick exit path first: nothing waits for a candle close while a position is open.
-            if tick_mode and engine.day is not None and engine.day.position is not None:
-                last_spot_ltp = get_spot_ltp(tsl, cfg["symbol"])
-                reason = engine.on_tick(last_spot_ltp, now_ist())
-                if reason or engine.day.position is None or engine.day.position.get("half_booked"):
-                    write_trades_csv(os.path.join(out_dir, "trades.csv"), engine.trades)
-                pos = engine.day.position
+            h = governor.holder()
+            if tick_mode and h is not None:
+                ltp = get_spot_ltp(tsl, h.symbol)
+                last_spot_ltp = {h.symbol: ltp}
+                reason = h.on_tick(ltp, now_ist())
+                if reason or h.day.position is None or h.day.position.get("half_booked"):
+                    write_outputs()
+                pos = h.day.position
                 option_live = None
                 if pos is not None and pos.get("option") and dashboard is not None:
                     try:
-                        option_live = pricer.ltp([l["symbol"] for l in pos["option"]["legs"]])
+                        option_live = pricers[h.symbol].ltp([l["symbol"] for l in pos["option"]["legs"]])
                     except Exception:
                         option_live = None
                 publish()
-            elif dashboard is not None and engine.day is not None and engine.day.position is None:
+            elif dashboard is not None and h is None:
                 option_live = None
                 last_spot_ltp = None
-            closed = fetch_closed(now)
-            if len(closed):
-                process(closed)
+            batches = fetch_all(now)
+            if any(len(b) for b in batches.values()):
+                process(batches)
             else:
                 publish()                      # flat and between closes: still refresh the forming candle
             # Intraday guarantee: nothing stays open past square_off_at even if that candle never arrives.
             now = now_ist()
-            if engine.day.position is not None and now.time() >= force_close_after:
-                log(f"Square-off candle not received by {force_close_after}; force-closing")
-                engine.force_close(now, "session end")
-                write_trades_csv(os.path.join(out_dir, "trades.csv"), engine.trades)
+            h = governor.holder()
+            if h is not None and now.time() >= force_close_after:
+                log(f"Square-off candle not received by {force_close_after}; force-closing {h.symbol}")
+                h.force_close(now, "session end")
+                write_outputs()
         except Exception:
             traceback.print_exc()
 
-        in_position = engine.day is not None and engine.day.position is not None
+        in_position = governor.holder() is not None
         time.sleep(_sleep_until_next_poll(now_ist(), poll, candle_minutes, boundary_offset,
                                           cap=tick_every if (tick_mode and in_position) else None))
 
@@ -666,7 +743,7 @@ def run_backtest(cfg, spot_path, fut_path, levels_path=None, out_dir=None):
 # =============================================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="NIFTY VWAP intraday strategy")
+    parser = argparse.ArgumentParser(description="Index VWAP intraday strategy (NIFTY, BANKNIFTY, ...)")
     parser.add_argument("--config", default=CONFIG_PATH)
     parser.add_argument("--backtest", action="store_true", help="run on CSV files instead of live Dhan data")
     parser.add_argument("--paper", action="store_true",

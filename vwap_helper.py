@@ -21,6 +21,7 @@ Direction convention: dir = -1 is a bearish (sell) trade, dir = +1 bullish (buy)
 """
 import csv
 import datetime
+from collections import ChainMap
 import math
 import os
 
@@ -65,6 +66,9 @@ def log(msg):
 
 DEFAULT_CONFIG = {
     "symbol": "NIFTY",
+    "instruments": {},              # {SYMBOL: {overrides}} to run several indices at once; empty = just `symbol`.
+                                    # An override may be any key below, or point_scale: multiply every
+                                    # point-based threshold (POINT_KEYS) by this factor. Day limits are shared.
     "timeframe": "5",
     "candle_minutes": 5,
     "poll_seconds": 3,              # live: poll Dhan this often; decisions are taken only on closed candles
@@ -170,6 +174,54 @@ def load_config(path="vwap_config.yaml"):
         for k, v in raw.items():
             cfg[k] = _coerce(v, DEFAULT_CONFIG.get(k))
     return cfg
+
+
+# Thresholds expressed in index points. They are tuned for NIFTY; another index gets them scaled by
+# its instruments.<SYMBOL>.point_scale unless it overrides the key itself.
+POINT_KEYS = ("slope_min", "zone_merge", "touch_tolerance", "stop_buffer", "hard_stop_extra", "max_stop",
+              "impulse_min", "trail_start_points", "trail_distance_points", "trail_step_points")
+
+
+def instrument_configs(cfg):
+    """{symbol: config} for every index the strategy runs on.
+
+    With no `instruments` block this is just {cfg['symbol']: cfg}. Otherwise each entry is a
+    ChainMap over the base config: its own symbol, its overrides, and every POINT_KEYS value
+    multiplied by point_scale (unless overridden). Reads of anything else fall through to the base
+    config live, so a dashboard change to exit_strategy reaches every instrument at once."""
+    spec = cfg.get("instruments") or {}
+    if not spec:
+        return {str(cfg["symbol"]): cfg}
+    out = {}
+    for sym, over in spec.items():
+        over = dict(over or {})
+        scale = float(over.pop("point_scale", 1.0) or 1.0)
+        top = {"symbol": str(sym).upper()}
+        for k in POINT_KEYS:
+            if k in over:
+                top[k] = _coerce(over.pop(k), DEFAULT_CONFIG.get(k))
+            elif scale != 1.0:
+                top[k] = round(float(cfg[k]) * scale, 4)
+        for k, v in over.items():
+            top[k] = _coerce(v, DEFAULT_CONFIG.get(k))
+        # Hand-entered levels are prices of one index: the base `symbol` keeps the top-level lists,
+        # any other index gets only what is written under its own entry.
+        if top["symbol"] != str(cfg.get("symbol", "")).upper():
+            for k in ("manual_supports", "manual_resistances"):
+                top.setdefault(k, [])
+        out[top["symbol"]] = ChainMap(top, cfg)
+    return out
+
+
+def index_lot_size(symbol, instrument_df, today=None):
+    """Lot size of the index's current future from Dhan's instrument master, or None if unknown."""
+    try:
+        fut = current_month_fut_symbol(symbol, instrument_df, today)
+        row = instrument_df[instrument_df["SEM_CUSTOM_SYMBOL"] == fut].iloc[0]
+        n = int(float(row["SEM_LOT_UNITS"]))
+        return n if n > 0 else None
+    except Exception:
+        return None
 
 
 def to_time(value):
@@ -641,6 +693,9 @@ class VwapEngine:
 
     def __init__(self, cfg, on_alert=None, on_signal=None, on_trade=None, on_exit=None, pricer=None):
         self.cfg = cfg
+        self.symbol = str(cfg.get("symbol", "NIFTY"))
+        self.governor = None            # DayGovernor when several indices share the day's limits
+        self.pending = None             # a valid plan held back for the governor to rank this candle
         self.pricer = pricer            # None: rupees from the fixed-delta model (backtest only)
         self.on_alert = on_alert
         self.on_signal = on_signal
@@ -767,12 +822,16 @@ class VwapEngine:
             return None
         if t > to_time(cfg["no_new_trade_after"]):
             return None
-        if day.losses >= int(cfg["max_losses_per_day"]):
-            return None
-        if day.trades >= int(cfg["max_trades_per_day"]):
-            return None
-        if day.pnl <= -float(cfg["max_daily_loss"]):
-            return None
+        if self.governor is not None:
+            if self.governor.entry_block() is not None:
+                return None
+        else:
+            if day.losses >= int(cfg["max_losses_per_day"]):
+                return None
+            if day.trades >= int(cfg["max_trades_per_day"]):
+                return None
+            if day.pnl <= -float(cfg["max_daily_loss"]):
+                return None
 
         bias = compute_bias(fut, ind, slope_lookback=int(cfg["slope_lookback"]),
                             slope_min=float(cfg["slope_min"]),
@@ -788,6 +847,11 @@ class VwapEngine:
             return None
 
         plan = plan_trade(signal, levels, ind, spot, cfg)
+        plan["symbol"] = self.symbol
+        if plan["valid"] and self.governor is not None:
+            # Several indices may fire on the same candle: the governor ranks them and enters one.
+            self.pending = {"plan": plan, "ts": ts, "bar": len(spot) - 1, "bias": bias}
+            return plan
         self.log_signal(ts, bias, plan)
         if plan["valid"]:
             self.enter(plan, ts, len(spot) - 1)
@@ -1032,7 +1096,7 @@ class VwapEngine:
         else:
             p["unpriced"] = True
         p["lots_open"] -= lots
-        row = {"lots": lots, "exit_fill": exit_fill, "points": points,
+        row = {"symbol": self.symbol, "lots": lots, "exit_fill": exit_fill, "points": points,
                "rupees": rupees, "reason": reason, "time": ts, "legs": legs, "charges": costs}
         p["exits"].append(row)
         rtxt = f"{rupees:.0f} rupees" if rupees is not None else "unpriced"
@@ -1051,6 +1115,7 @@ class VwapEngine:
     def log_signal(self, ts, bias, plan):
         z = plan["zone"]
         row = {
+            "symbol": self.symbol,
             "timestamp": ts, "picture": plan["picture"], "dir": plan["dir"], "bias": bias,
             "entry": plan["entry"], "stop": plan.get("stop"), "target1": plan.get("target1"),
             "target2": plan.get("target2"), "risk": plan.get("risk"), "reward": plan.get("reward"),
@@ -1087,6 +1152,7 @@ class VwapEngine:
                 parts.append(f"{l['side']} {l['symbol']} {l['entry']:.2f} -> {xs_txt}")
             leg_txt = "; ".join(parts)
         row = {
+            "symbol": self.symbol,
             "date": p["entry_time"].date(), "entry_time": p["entry_time"].time(),
             "exit_time": pd.Timestamp(ts).time(),
             "picture": p["picture"], "dir": p["dir"], "fill": p["fill"],
@@ -1115,10 +1181,83 @@ def _candle_dict(c):
     }
 
 
+class DayGovernor:
+    """One set of day limits and one open position across several engines (one per index).
+
+    Each engine checks entry_block() before looking for a setup, so max_trades_per_day,
+    max_losses_per_day and max_daily_loss count every index together and no second position
+    opens while one is on. Valid plans found on the same candle are parked on the engines
+    (engine.pending); resolve() ranks them by reward-to-risk, then zone confirmations, then the
+    smaller stop, enters the strongest and logs the others as rejected ("yielded to ...")."""
+
+    def __init__(self, cfg, engines):
+        self.cfg = cfg
+        self.engines = dict(engines)
+        for e in self.engines.values():
+            e.governor = self
+
+    def days(self):
+        return [e.day for e in self.engines.values() if e.day is not None]
+
+    def totals(self):
+        days = self.days()
+        return {"trades": sum(d.trades for d in days), "losses": sum(d.losses for d in days),
+                "pnl": float(sum(d.pnl for d in days))}
+
+    def holder(self):
+        """The engine with the open position, or None."""
+        for e in self.engines.values():
+            if e.day is not None and e.day.position is not None:
+                return e
+        return None
+
+    def entry_block(self):
+        """Why no new entry may open now, or None."""
+        h = self.holder()
+        if h is not None:
+            return f"position open on {h.symbol}"
+        t = self.totals()
+        cfg = self.cfg
+        if t["losses"] >= int(cfg["max_losses_per_day"]):
+            return "max losses for the day"
+        if t["trades"] >= int(cfg["max_trades_per_day"]):
+            return "max trades for the day"
+        if t["pnl"] <= -float(cfg["max_daily_loss"]):
+            return "max daily loss"
+        return None
+
+    @staticmethod
+    def strength(plan):
+        rr = float(plan["reward"]) / float(plan["risk"]) if plan.get("risk") else 0.0
+        return (round(rr, 4), int(plan["zone"].get("confirmations", 1)), -float(plan["risk"] or 0.0))
+
+    def resolve(self):
+        """Enter the strongest pending plan (if any) and reject the rest. Returns the engine entered."""
+        pend = [(e, e.pending) for e in self.engines.values() if e.pending is not None]
+        for e in self.engines.values():
+            e.pending = None
+        if not pend:
+            return None
+        pend.sort(key=lambda ep: self.strength(ep[1]["plan"]), reverse=True)
+        best_e, best = pend[0]
+        best_rr = self.strength(best["plan"])[0]
+        for e, p in pend[1:]:
+            rr = self.strength(p["plan"])[0]
+            p["plan"]["valid"] = False
+            p["plan"]["reject_reason"] = f"yielded to {best_e.symbol} (R:R {rr:.2f} vs {best_rr:.2f})"
+            e.log_signal(p["ts"], p["bias"], p["plan"])
+        if len(pend) > 1:
+            log(f"{len(pend)} setups on this candle; taking {best_e.symbol} (R:R {best_rr:.2f})")
+        best_e.log_signal(best["ts"], best["bias"], best["plan"])
+        best_e.enter(best["plan"], best["ts"], best["bar"])
+        return best_e
+
+
 def format_alert(plan, ts, replay=False):
     side = "SELL" if plan["dir"] == -1 else "BUY"
     prefix = "[REPLAY] " if replay else ""
-    line = (f"{prefix}{pd.Timestamp(ts).strftime('%H:%M')} {side} {picture_label(plan['picture'])} | "
+    sym = f"{plan['symbol']} " if plan.get("symbol") else ""
+    line = (f"{prefix}{pd.Timestamp(ts).strftime('%H:%M')} {sym}{side} {picture_label(plan['picture'])} | "
             f"entry {plan['entry']:.2f} | stop {plan['stop']:.2f} | target {plan['target1']:.2f} | "
             f"risk {plan['risk']:.2f} | lots {plan['lots']}")
     if "option" in plan and not replay:
@@ -1147,10 +1286,10 @@ def format_exit(row, ts, day_pnl, direction):
 # Outputs
 # =============================================================================
 
-SIGNAL_COLUMNS = ["timestamp", "picture", "dir", "bias", "entry", "stop", "target1", "target2",
+SIGNAL_COLUMNS = ["symbol", "timestamp", "picture", "dir", "bias", "entry", "stop", "target1", "target2",
                   "risk", "reward", "lots", "valid", "reject_reason", "zone_low", "zone_high",
                   "confirmations"]
-TRADE_COLUMNS = ["date", "entry_time", "exit_time", "picture", "dir", "fill", "exit_fill", "stop",
+TRADE_COLUMNS = ["symbol", "date", "entry_time", "exit_time", "picture", "dir", "fill", "exit_fill", "stop",
                  "target1", "lots", "points", "rupees", "exit_reason", "structure", "legs", "amount",
                  "charges", "rupee_model", "exit_strategy", "execution"]
 
