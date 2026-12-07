@@ -1,0 +1,141 @@
+# VWAP intraday strategy configuration. All thresholds live here; nothing is
+# hard-coded in the detectors. Values are starting defaults, not tuned.
+
+# ---- instrument / data ----
+symbol: NIFTY
+timeframe: "5"                 # Dhan intraday timeframe (minutes, as string)
+candle_minutes: 5
+poll_seconds: 3                # live mode: poll Dhan this often; decisions only on closed candles
+boundary_offset_seconds: 1     # live mode: one poll always lands this long after each candle close
+
+# ---- session gates (IST, HH:MM, candle start time) ----
+no_trade_before: "09:45"
+no_new_trade_after: "14:45"
+square_off_at: "15:15"
+opening_range_start: "09:15"
+opening_range_end: "09:30"     # exclusive: candles 09:15, 09:20, 09:25
+
+# ---- indicators / bias ----
+slope_lookback: 6              # candles
+slope_min: 5.0                 # points
+flat_min_crosses: 3
+avg_range_lookback: 10         # candles
+basis_lookback: 5              # candles
+
+# ---- zones / triggers ----
+zone_merge: 20.0               # points
+touch_tolerance: 10.0          # points
+
+# ---- stops / targets ----
+stop_buffer: 10.0              # points
+hard_stop_extra: 15.0          # points
+max_stop: 50.0                 # points
+min_reward_risk: 2.0
+
+# ---- picture 2 (pullback) ----
+impulse_min: 60.0              # points
+impulse_max_bars: 6
+pullback_min_bars: 3
+pullback_lookback: 12          # candles searched for the pivot
+
+# ---- picture 3 (reclaim) ----
+reclaim_body_factor: 0.8       # cross candle body >= factor * avg_range
+reclaim_retest_bars: 6
+
+# ---- exits ----
+# tick (default, live): once a position is open the loop reads the spot LTP every tick_poll_seconds
+#   and exits the instant the stop or a target trades, at that LTP. No candle-close exits (no stop
+#   on close, bias stop, time stop or hard stop); only the 15:15 square off / force close remain.
+# candle: the spec's close-based checks. Backtests always use this (CSV candles carry no ticks).
+exit_mode: tick
+tick_poll_seconds: 2
+
+# ---- exit strategy ----
+# hybrid (default): 1 lot -> no trailing, exit all at target 1. 2+ lots -> half at target 1, stop to the
+#        fill, the rest trails (no target 2). No trailing before target 1. Broker legs start fixed and are
+#        re-armed as trailing for the remainder after the half-book.
+# trail: ride the trend. No target exits; once the trade is trail_start_points in profit the stop
+#        follows the best price at trail_distance_points behind, in trail_step_points jumps, never
+#        loosening. Exits: "trailing stop", or "stop" before trailing began, or square off.
+#        Real trades: the broker stop-loss leg is re-pointed on every move and carries Dhan's trailing
+#        jump (delta * trail_step_points in premium); the broker target leg is parked far away.
+# fixed: the spec's rules. Fixed stop, target 1, half-book, target 2, time stop (candle mode). No trailing.
+# Stamped on each position at entry. The dashboard toggle changes it for NEW trades. To forward test
+# both at once, run two paper instances with different configs, output_dir and dashboard_port.
+exit_strategy: hybrid
+trail_start_points: 20.0
+trail_distance_points: 20.0
+trail_step_points: 5.0
+
+# ---- management (candle mode only) ----
+time_stop_bars: 4
+time_stop_progress: 0.5        # fraction of risk that must be gained
+
+# ---- risk / sizing ----
+risk_per_trade: 3000           # rupees
+max_daily_loss: 5000           # rupees
+max_losses_per_day: 2
+max_trades_per_day: 2
+lot_size: 65
+delta: 0.5
+cost_per_trade: 100            # rupees, round trip, per lot. BACKTEST ONLY: live/paper use the
+                               # Dhan charge schedule below
+
+# ---- levels ----
+levels_mode: auto              # auto | manual
+levels_file: levels.csv        # used when levels_mode is manual: rows of date,price
+
+# Extra support / resistance prices you supply by hand. They are merged into the level pool
+# in every levels_mode, alongside previous-day high/low/close, opening range and VWAP, and
+# are used for zones, stops and targets exactly like those. Leave empty ([]) to disable.
+manual_supports: [25661, 25538, 25518, 25467, 25388, 25731]            # e.g. [25500, 25450]
+manual_resistances: [25798, 26383]         # e.g. [25900, 25950]
+
+# ---- outputs ----
+output_dir: results
+
+# ---- live mode ----
+trade_mode: paper              # paper (default): simulated fills on real quotes, no orders
+                               # alert: print valid plans only
+                               # live: REAL MARKET ORDERS on Dhan. Also switchable on the dashboard (needs confirmation)
+dashboard: true                # serve the dashboard at http://127.0.0.1:<dashboard_port>/ in live modes
+dashboard_port: 8787
+force_close_grace_minutes: 1   # force-close an open position this many minutes after square_off_at
+                               # if the square-off candle has not arrived (all trades are intraday)
+
+# ---- option expression (live alert / paper) ----
+# Which option structure each picture deploys, per the cheat sheet. Legs are priced with real
+# Dhan LTPs at entry and at every exit; the alert shows the amount needed (premium for debit
+# structures, Dhan margin for credit structures). Choices:
+#   long_call, long_put, bull_call_spread, bear_put_spread,     (debit)
+#   bear_call_spread, bull_put_spread, short_call, short_put    (credit; naked sells have no loss cap)
+option_expiry_index: 0         # 0 = nearest expiry
+spread_width_strikes: 2        # strikes between the two legs of a spread (50 pts each on NIFTY)
+option_slippage_points: 0.5    # per option unit, against you on every fill: buy at LTP + 0.5, sell at LTP - 0.5,
+                               # on entry and on exit of each leg. 0 to book fills at the quoted LTP.
+
+# Broker-side safety net (real trades only). Each leg is placed as a Dhan super order: MARKET entry
+# plus target and stop-loss legs held at the broker, at the delta-estimated option price for the
+# strategy's spot stop/target pushed out by the buffer (estimated stop 35 below -> placed 40 below).
+# The program's tick exit fires first; the broker legs only matter if this machine dies.
+safety_net: true
+safety_buffer_points: 5.0
+
+# Live/paper charges: Dhan's published brokerage plus statutory charges at actuals, applied to every
+# executed order (one per leg per side). Defaults verified 5 Dec 2026; override a key here if a rate changes.
+charges:
+  brokerage_per_order: 20.0    # Dhan: Rs 20 per executed order (F&O)
+  stt_sell_pct: 0.15           # STT on sell-side premium (Finance Act 2026, from 1 Apr 2026)
+  exchange_txn_pct: 0.03553    # NSE Rs 3,553 per crore of premium each side (NSE/FA/73061, from 1 Mar 2026)
+  sebi_pct: 0.0001             # SEBI turnover fee, Rs 10 per crore
+  stamp_buy_pct: 0.003         # stamp duty on buy-side premium
+  gst_pct: 18.0                # on brokerage + exchange + SEBI
+option_structures:
+  picture_2: {sell: long_put, buy: long_call}                 # sheet: naked put/call buy or debit spread
+  picture_3: {sell: bear_call_spread, buy: bull_put_spread}   # sheet: credit spread or naked sell
+  picture_4: {sell: long_put, buy: long_call}
+  picture_5: {sell: bear_call_spread, buy: bull_put_spread}
+
+# ---- alerts (optional; leave blank to only print) ----
+telegram_bot_token: ""
+telegram_chat_id: ""
